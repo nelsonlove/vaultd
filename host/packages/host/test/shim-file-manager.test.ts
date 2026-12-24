@@ -420,6 +420,9 @@ describe("FileManager.renameFile", () => {
     // linking to `from` BEFORE the rename — here `B.md`, whose `[[A]]` the
     // daemon rewrote. `links_rewritten: 1` names no path, so the list comes
     // from the mirror's backlink index rather than from the response.
+    // The renamed note is new to the mirror, so the warm mirror reads it for
+    // its position index (issue #27): the daemon has its bytes at the new path.
+    harness.autoServeFiles({ "Renamed.md": "# Renamed\n" });
     const refetching = harness.answerRefetch(
       5,
       [
@@ -451,6 +454,9 @@ describe("FileManager.renameFile", () => {
       // if nothing else touched it.
       link_rewrite_failures: [{ path: "Busy.md", reason: "revision_conflict" }],
     });
+    // The renamed note is new to the mirror, so the warm mirror reads it for
+    // its position index (issue #27): the daemon has its bytes at the new path.
+    harness.autoServeFiles({ "Renamed.md": "# Renamed\n" });
     const refetching = harness.answerRefetch(
       6,
       [
@@ -496,6 +502,9 @@ describe("FileManager.renameFile", () => {
       links_rewritten: 1,
       link_rewrite_failures: [],
     });
+    // The renamed note is new to the mirror, so the warm mirror reads it for
+    // its position index (issue #27): the daemon has its bytes at the new path.
+    harness.autoServeFiles({ "Renamed.md": "# Renamed\n" });
     const refetching = harness.answerRefetch(
       5,
       [
@@ -525,6 +534,9 @@ describe("FileManager.renameFile", () => {
       links_rewritten: 1,
       link_rewrite_failures: [],
     });
+    // The renamed note is new to the mirror, so the warm mirror reads it for
+    // its position index (issue #27): the daemon has its bytes at the new path.
+    harness.autoServeFiles({ "Moved/A.md": "# Renamed\n" });
     const refetching = harness.answerRefetch(
       7,
       [

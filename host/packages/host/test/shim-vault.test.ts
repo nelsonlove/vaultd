@@ -136,6 +136,9 @@ describe("Vault writes", () => {
       links_rewritten: 1,
       link_rewrite_failures: [],
     });
+    // The renamed note is new to the mirror, so the warm mirror reads it for
+    // its position index (issue #27): the daemon has its bytes at the new path.
+    harness.autoServeFiles({ "Renamed.md": "# Renamed\n" });
     const refetching = harness.answerRefetch(
       4,
       [
@@ -147,6 +150,8 @@ describe("Vault writes", () => {
     await pending;
     expect([...(await refetching)].sort()).toEqual(["A.md", "B.md", "Renamed.md"]);
     expect(harness.mirror.note("B.md")?.revision).toBe("blake3:b2");
+    // A renamed note is a new path, and it keeps a position index.
+    expect(harness.mirror.positions("Renamed.md")).toBeDefined();
   });
 
   it("refetches a renamed folder's whole subtree, at both ends", async () => {
