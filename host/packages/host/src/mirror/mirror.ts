@@ -556,27 +556,30 @@ class MirrorState implements MirrorSink {
   }
 
   /**
-   * Keep the position indexes of every note whose revision did not change, and
-   * report the rows that need re-warming.
+   * Keep the position indexes of every note whose revision did not change.
    *
    * A note whose revision moved loses its index — one built from the old bytes
-   * would put every span in that note a few characters off, silently. The
-   * returned rows are exactly those whose index existed *and* is now void, so
-   * the caller re-warms what was warm and leaves a cold mirror cold.
+   * would put every span in that note a few characters off, silently. What is
+   * left without an index is {@link coldNotes}, which the caller warms.
    */
-  adoptPositions(previous: MirrorState): MirrorNoteRow[] {
-    const restale: MirrorNoteRow[] = [];
+  adoptPositions(previous: MirrorState): void {
     for (const [path, index] of previous.positionIndexes) {
       const after = this.notes.get(path);
       if (!after) continue;
       const before = previous.notes.get(path);
       if (before && before.revision === after.revision) {
         this.positionIndexes.set(path, index);
-        continue;
       }
-      restale.push(after);
     }
-    return restale;
+  }
+
+  /** Every note row that has no position index. */
+  coldNotes(): MirrorNoteRow[] {
+    const cold: MirrorNoteRow[] = [];
+    for (const row of this.notes.values()) {
+      if (!this.positionIndexes.has(row.path)) cold.push(row);
+    }
+    return cold;
   }
 
   // --- Queries --------------------------------------------------------------
@@ -831,6 +834,18 @@ export class Mirror implements MirrorQuery {
   private snapshotHydrationMsValue = 0;
   private queue: Promise<void> = Promise.resolve();
   private resyncingValue = false;
+  /**
+   * Set when {@link warmPositions} first starts, and never cleared.
+   *
+   * From then on every note row this mirror installs without a position index
+   * is warmed, whichever road installed it: a delta, the host's own write, or
+   * a re-hydration. Before it, nothing is warmed, so a mirror that was never
+   * warmed stays cold and the lifecycle's start-up order holds.
+   *
+   * On the mirror rather than on its {@link MirrorState}, because a resync
+   * replaces the state and the mirror is no less warm for it.
+   */
+  private warm = false;
   /** Set by {@link Mirror.stop}: the queue is closed and applies nothing more. */
   private stopped = false;
   /** Set by {@link Mirror.empty}: never hydrated, and events move nothing. */
@@ -1388,9 +1403,15 @@ export class Mirror implements MirrorQuery {
    * A note whose bytes have already moved past the row is **skipped rather than
    * indexed**: an index built from newer source would put every span in that
    * note a few characters off, silently. The `generation_committed` for that
-   * write is already coming, and it re-warms.
+   * write is already coming, and it warms the note, because from this call on
+   * every installed row without an index is warmed (see {@link warm}).
+   *
+   * The flag goes up **before** the snapshot of what to warm, because a delta
+   * can apply while this runs: a note created or replaced after the snapshot
+   * is then warmed by that delta rather than by nobody.
    */
   async warmPositions(): Promise<{ warmed: number; elapsedMs: number }> {
+    this.warm = true;
     const started = this.config.clock.now();
     const pending = [...this.state.notes.values()].filter(
       (row) => !this.state.positionIndexes.has(row.path),
@@ -1837,21 +1858,21 @@ export class Mirror implements MirrorQuery {
       const existing = this.state.entries.get(entry.path);
       const previousStamp = existing ? stampOf(existing) : null;
       const previousRevision = this.state.notes.get(entry.path)?.revision ?? null;
-      const hadIndex = this.state.positionIndexes.has(entry.path);
       this.state.upsertEntry(entry);
       const row = plan.notes.get(entry.path);
       let noteMoved = false;
       if (row) {
         noteMoved = previousRevision !== row.revision;
         this.state.upsertNote(row);
-        if (noteMoved) {
-          // The position index was built from the old bytes, so every span in
-          // that note would now be a few characters off. Drop it, and re-warm
-          // it only if it was warm before: a cold mirror stays cold, and a warm
-          // one stays warm.
-          this.state.positionIndexes.delete(entry.path);
-          if (hadIndex) restale.push(row);
-        }
+        // The position index was built from the old bytes, so every span in
+        // that note would now be a few characters off. Drop it.
+        if (noteMoved) this.state.positionIndexes.delete(entry.path);
+        // Then warm **every** installed row that has no index, once the mirror
+        // is warm: a moved note, a created one (issue #27: it never had an
+        // index, so a rule of "re-warm what was warm" left it cold until a
+        // restart), and one whose earlier warm was skipped or failed. A cold
+        // mirror stays cold.
+        if (this.warm && !this.state.positionIndexes.has(entry.path)) restale.push(row);
       }
       // Classified against the state **after** the deletes, which is what makes
       // a path in both lists come out as a create: rule W6 says the thing there
@@ -2030,23 +2051,25 @@ export class Mirror implements MirrorQuery {
       // every query until the swap, so nothing reads a half-filled vault.
       const staging = new MirrorState();
       const summary = await hydrateInto(this.client(), this.config, staging);
-      const restale = staging.adoptPositions(this.state);
+      staging.adoptPositions(this.state);
       this.state = staging;
       this.generationValue = Math.max(this.generationValue, summary.generation);
       this.appliedThroughValue = Math.max(this.appliedThroughValue, summary.generation);
-      // **Re-warm what the swap invalidated**, exactly as the delta path does.
-      // `adoptPositions` kept the index of every note whose revision did not
-      // move — a `read_file` well saved — and a note whose revision *did* move
-      // has no index at all until something builds one. Nothing else ever
-      // would: `positions` would answer `undefined` and Task 8's `getFileCache`
-      // would answer `null` for that note, to every plugin, for the rest of the
-      // session. After `watcher_overflow`, `subscriber_lag` or an engine
-      // restart, that is every note that changed while this host was blind.
+      // **Warm every note the swap left without an index**, exactly as the
+      // delta path does, once the mirror is warm. `adoptPositions` kept the
+      // index of every note whose revision did not move — a `read_file` well
+      // saved — and a note whose revision *did* move, or that is new to this
+      // host, has no index at all until something builds one. Nothing else
+      // ever would: `positions` would answer `undefined` and Task 8's
+      // `getFileCache` would answer `null` for that note, to every plugin, for
+      // the rest of the session. After `watcher_overflow`, `subscriber_lag` or
+      // an engine restart, that is every note that changed or was created
+      // while this host was blind (issue #27 for the created ones).
       //
       // After the swap, because `warmOne` checks the row it is warming against
       // the live state. Before `emit`, so a listener that reads `positions` on
       // the batch finds them.
-      await this.reWarm(restale, null);
+      if (this.warm) await this.reWarm(this.state.coldNotes(), null);
       const batch = this.synthesizeDiff(previous, previousRevisions);
       // Same rule as the delta path: a re-hydration that found the vault
       // exactly as the mirror already held it has nothing to tell anyone.
@@ -2119,6 +2142,10 @@ export class Mirror implements MirrorQuery {
     }
     // Two checks for the same hazard from two directions: the bytes moved past
     // the row, or a delta replaced the row while this read was in flight.
+    // A skip here is not final. Either way a generation installs the newer
+    // row, and on a warm mirror that install warms every row without an index
+    // (issue #27), so the note is tried again once per generation that touches
+    // it, with no loop of its own.
     if (response.revision !== row.revision) return false;
     const current = this.state.notes.get(row.path);
     if (!current || current.revision !== row.revision) return false;
