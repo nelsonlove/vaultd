@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Mirror } from "../src/mirror/mirror";
 import { defaultHostConfig, systemClock } from "../src/config";
 import { assembleShim } from "../src/testing/assemble";
-import { TFile } from "../src/shim/files";
+import { TFile, TFolder } from "../src/shim/files";
 import type { HostConfig } from "../src/config";
 import type { MirrorChangeBatch } from "../src/mirror/types";
 import type { Vault } from "../src/shim/vault";
@@ -39,13 +39,36 @@ const HIDDEN_FILES = [
   ".obsidian-headless/plugins/x/data.json",
   ".hidden/B.md",
   ".trash/C.md",
+  "Notes/.attic/F.md",
 ];
 
-/** The hidden folders themselves, and one nested folder inside one. */
-const HIDDEN_FOLDERS = [".obsidian", ".obsidian-headless", ".hidden", ".trash", ".obsidian/plugins"];
+/**
+ * The hidden folders themselves, one nested folder inside one, and one hidden
+ * folder under a visible folder.
+ */
+const HIDDEN_FOLDERS = [
+  ".obsidian",
+  ".obsidian-headless",
+  ".hidden",
+  ".trash",
+  ".obsidian/plugins",
+  "Notes/.attic",
+];
 
-/** Files written under a hidden folder while the host runs. */
-const HIDDEN_FILES_LATER = [".obsidian/plugins/x/new.json", ".hidden/New.md"];
+/**
+ * Files written under a hidden folder while the host runs: two under folders
+ * that existed at start, and two under brand-new hidden folders, one at the
+ * root and one under a visible folder.
+ */
+const HIDDEN_FILES_LATER = [
+  ".obsidian/plugins/x/new.json",
+  ".hidden/New.md",
+  ".newhidden/D.md",
+  "Notes/.cache/E.md",
+];
+
+/** The hidden folders created while the host runs. */
+const HIDDEN_FOLDERS_LATER = [".newhidden", "Notes/.cache"];
 
 function vaultFor(files: Record<string, string>): HostConfig {
   const root = scratchRoot("vaultd-dot-folders-real-");
@@ -65,6 +88,9 @@ function vaultFor(files: Record<string, string>): HostConfig {
     vaultdBinary: BINARY,
     vaultdArgs: ["--vault", vault, "--index", index],
     indexPath: index,
+    // This host's own state stays under the scratch root, never the
+    // developer's state directory.
+    dataDir: join(root, "state"),
     restartBackoffMs: [50, 50],
   };
 }
@@ -74,6 +100,8 @@ interface Host {
   mirror: Mirror;
   supervisor: Supervisor;
   batches: MirrorChangeBatch[];
+  /** Every error a live event's application threw, kept rather than dropped. */
+  failures: Error[];
 }
 
 /** A shim over a real engine, with every batch replayed into the file index. */
@@ -85,6 +113,7 @@ async function hostOn(config: HostConfig): Promise<Host> {
     client: () => supervisor.client(),
     mirror,
     clock: systemClock(),
+    dataDir: config.dataDir,
   });
   const vault = assembly.app.vault;
   const batches: MirrorChangeBatch[] = [];
@@ -92,12 +121,33 @@ async function hostOn(config: HostConfig): Promise<Host> {
     batches.push(batch);
     vault.applyBatch(batch);
   });
-  return { vault, mirror, supervisor, batches };
+  return { vault, mirror, supervisor, batches, failures: [] };
 }
 
 function expectUnreachable(vault: Vault, path: string): void {
   expect(vault.getAbstractFileByPath(path), `getAbstractFileByPath(${path})`).toBeNull();
   expect(vault.getFileByPath(path), `getFileByPath(${path})`).toBeNull();
+}
+
+function expectFolderUnreachable(vault: Vault, path: string): void {
+  expectUnreachable(vault, path);
+  expect(vault.getFolderByPath(path), `getFolderByPath(${path})`).toBeNull();
+}
+
+/**
+ * Whether a tree row of this kind at this path would be a hidden folder or lie
+ * under one.
+ *
+ * Told apart by kind, not by name alone: every segment but the last names a
+ * folder, so a dot there is a hidden folder; the last segment is a hidden
+ * folder only when the row is a folder. A dot FILE outside a hidden folder is a
+ * legal row.
+ */
+function inHiddenFolder(path: string, isFolder: boolean): boolean {
+  const segments = path.split("/");
+  const last = segments.pop() ?? "";
+  if (segments.some((segment) => segment.startsWith("."))) return true;
+  return isFolder && last.startsWith(".");
 }
 
 function expectNotListed(vault: Vault, paths: string[]): void {
@@ -107,9 +157,17 @@ function expectNotListed(vault: Vault, paths: string[]): void {
     ...vault.getAllLoadedFiles().map((file) => file.path),
   ]);
   for (const path of paths) expect(listed.has(path), `${path} is listed`).toBe(false);
-  // No listed path lies under a hidden folder at all.
-  const underHidden = [...listed].filter((path) => /(^|\/)\.[^/]+\//.test(path));
-  expect(underHidden).toEqual([]);
+  // No listed row is a hidden folder or lies under one.
+  const loaded = [...vault.getAllLoadedFiles(), ...vault.getAllFolders(true)];
+  const hidden = loaded
+    .filter((node) => inHiddenFolder(node.path, node instanceof TFolder))
+    .map((node) => node.path);
+  expect(hidden).toEqual([]);
+  // No folder at all has a dot name.
+  const dotFolders = loaded
+    .filter((node) => node instanceof TFolder && node.name.startsWith("."))
+    .map((node) => node.path);
+  expect(dotFolders).toEqual([]);
 }
 
 afterEach(cleanupRealDaemons);
@@ -131,10 +189,7 @@ describe.skipIf(!BINARY_EXISTS)("path lookups under hidden folders, against a re
     expect(vault.getFileByPath(NOTE)?.path).toBe(NOTE);
 
     for (const path of HIDDEN_FILES) expectUnreachable(vault, path);
-    for (const path of HIDDEN_FOLDERS) {
-      expectUnreachable(vault, path);
-      expect(vault.getFolderByPath(path), `getFolderByPath(${path})`).toBeNull();
-    }
+    for (const path of HIDDEN_FOLDERS) expectFolderUnreachable(vault, path);
 
     // A dot FILE outside a hidden folder is an ordinary tree row.
     for (const path of [DOT_FILE_IN_FOLDER, DOT_FILE_AT_ROOT]) {
@@ -143,7 +198,7 @@ describe.skipIf(!BINARY_EXISTS)("path lookups under hidden folders, against a re
     }
 
     expectNotListed(vault, [...HIDDEN_FILES, ...HIDDEN_FOLDERS]);
-  }, 60_000);
+  }, 120_000);
 
   it("still answers null for files that arrive under hidden folders while the host runs", async () => {
     const config = vaultFor({
@@ -152,7 +207,9 @@ describe.skipIf(!BINARY_EXISTS)("path lookups under hidden folders, against a re
     });
     const host = await hostOn(config);
     await host.supervisor.subscribe((event) => {
-      void host.mirror.applyEvent(event).catch(() => undefined);
+      void host.mirror.applyEvent(event).catch((error: unknown) => {
+        host.failures.push(error instanceof Error ? error : new Error(String(error)));
+      });
     });
 
     // Another process writes under the hidden folders, then writes a normal
@@ -170,18 +227,29 @@ describe.skipIf(!BINARY_EXISTS)("path lookups under hidden folders, against a re
       `the note ${marker} to reach the tree`,
       () => host.vault.getFileByPath(marker) !== null,
       () =>
-        `batches so far: ${JSON.stringify(host.batches.map((batch) => [...batch.created, ...batch.modified]))}`,
+        `batches so far: ${JSON.stringify(host.batches.map((batch) => [...batch.created, ...batch.modified]))}, ` +
+        `failures: ${host.failures.map((error) => error.message).join(" | ")}`,
       30_000,
     );
 
     for (const path of [...HIDDEN_FILES_LATER, ...HIDDEN_FILES]) expectUnreachable(host.vault, path);
-    for (const path of HIDDEN_FOLDERS) {
-      expectUnreachable(host.vault, path);
-      expect(host.vault.getFolderByPath(path), `getFolderByPath(${path})`).toBeNull();
+    for (const path of [...HIDDEN_FOLDERS_LATER, ...HIDDEN_FOLDERS]) {
+      expectFolderUnreachable(host.vault, path);
     }
-    expectNotListed(host.vault, [...HIDDEN_FILES_LATER, ...HIDDEN_FILES, ...HIDDEN_FOLDERS]);
-    // No batch the host applied named a path under a hidden folder.
+    expectNotListed(host.vault, [
+      ...HIDDEN_FILES_LATER,
+      ...HIDDEN_FILES,
+      ...HIDDEN_FOLDERS_LATER,
+      ...HIDDEN_FOLDERS,
+    ]);
+    // No batch the host applied named a hidden folder or a path under one. A
+    // name whose last segment has a dot is a hidden folder only if it is a
+    // folder, so its kind is read from the tree; a name the tree no longer
+    // holds is checked as a folder, the stricter reading.
     const named = host.batches.flatMap((batch) => [...batch.created, ...batch.modified]);
-    expect(named.filter((path) => /(^|\/)\.[^/]+\//.test(path))).toEqual([]);
-  }, 60_000);
+    expect(
+      named.filter((path) => inHiddenFolder(path, !(host.vault.getAbstractFileByPath(path) instanceof TFile))),
+    ).toEqual([]);
+    expect(host.failures).toEqual([]);
+  }, 120_000);
 });
